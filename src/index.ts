@@ -2,13 +2,11 @@
 /**
  * Studiolo MCP Server
  *
- * Read-only access to the local visual reference archive at Design Work/_inspo/, so an
- * assistant can search it and actually look at what is in it.
+ * Access to the folders the Studiolo app reads, so an assistant can search them, actually look
+ * at what is in them, and name and file things (the writes are the three tools that say so).
  *
- * Read-only on purpose. Writing labels was considered and dropped: in Claude Code the
- * filesystem is already reachable, so a write tool would duplicate something that already
- * works. The reason this server exists at all is the clients that have no filesystem —
- * Claude desktop, phone, anything else speaking MCP.
+ * The reason this server exists at all is the clients that have no filesystem: Claude desktop,
+ * phone, anything else speaking MCP.
  *
  * It is a thin client of the canvas app itself on :4444, which already builds the joined index
  * (paths, _manifest.md labels and page clips, pixel dimensions, video duration) and already
@@ -59,6 +57,7 @@ type IndexFile = {
   duration?: number;
   link?: { title?: string; url?: string; note?: string; date?: string };
   label?: { screen?: string; note?: string };
+  ocr?: string;          // words read from the picture on the Mac (server/ocr.js), capped
 };
 
 /* Loaded once, at module scope, rather than inside the tool: the search language is not per-query
@@ -69,13 +68,18 @@ const { parseQuery, matchesQuery, normalize: normalizeQuery } = await import('..
    throws and is false — so a bare request from this process would be turned away. Naming the app's
    own origin is honest rather than a bypass: this is a local process talking to the app on
    loopback, exactly as `desktop/api.js` does for the menu bar. */
-async function post(route: string, body: unknown): Promise<any> {
+/* The app's answer when its trial has ended and a tool may not write (D84). Its message is the
+   whole sentence to pass on, said plainly rather than as a failure to reach the app. */
+class TrialEnded extends Error {}
+
+async function post(route: string, body: unknown, extra: Record<string, string> = {}): Promise<any> {
   const res = await fetch(`${HQ}${route}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: HQ },
+    headers: { 'Content-Type': 'application/json', Origin: HQ, ...extra },
     body: JSON.stringify(body),
   });
   const text = await res.text();
+  if (res.status === 423) throw new TrialEnded(text.slice(0, 400));
   if (!res.ok) throw new Error(`${res.status} ${text.slice(0, 160)}`);
   try { return JSON.parse(text); } catch { return {}; }
 }
@@ -221,12 +225,29 @@ const isVideo = (f: IndexFile) => f.kind === 'video' || /\.(mp4|mov|m4v|webm)$/i
  * It showed up here as `"die cut"` matching nothing while the archive holds ten of them, because
  * they are written `die-cut` and only normalisation makes the hyphen a space. Found by running the
  * three example queries rather than by reading the diff. */
-function haystack(f: IndexFile) {
+/* CACHED BY CONTENT, because the index is fetched fresh on every call and normalizing every item's
+   text again on every search was the cost (about 35 M characters a search at 50,000 items, with the
+   picture words in). The raw join is cheap; normalizing it is not, so a path whose raw text has not
+   changed keeps its normalized form (pre-ship audit 2026-12-04, P3-9). */
+const hayCache = new Map<string, { raw: string; norm: string }>();
+function normalized(key: string, raw: string) {
+  const hit = hayCache.get(key);
+  if (hit && hit.raw === raw) return hit.norm;
+  const norm = normalizeQuery(raw);
+  hayCache.set(key, { raw, norm });
+  return norm;
+}
+function written(f: IndexFile) {
   const L = f.link ?? {};
   const M = f.label ?? {};
-  return normalizeQuery([f.path, L.title, L.url, L.note, M.screen, M.note]
-    .filter(Boolean)
-    .join(' '));
+  return [f.path, L.title, L.url, L.note, M.screen, M.note].filter(Boolean).join(' ');
+}
+function haystack(f: IndexFile) {
+  return normalized(f.path, [written(f), f.ocr].filter(Boolean).join(' '));
+}
+// Everything but the picture's words, to say when those words are the only reason an item matched.
+function haystackWritten(f: IndexFile) {
+  return normalized(`${f.path}\u0000w`, written(f));
 }
 
 // One line per hit. Deliberately compact: a search can return thirty of these and the point is
@@ -257,8 +278,9 @@ server.tool(
   'search_inspo',
   `Search the person's local visual reference archive by text.
 
-Matches across the filename and folder, a saved page's title, URL and note, and the _manifest.md
-label and note written for an image. Every space-separated
+Matches across the filename and folder, a saved page's title, URL and note, the _manifest.md
+label and note written for an image, and the words visible in the image itself (read on the Mac,
+so a screenshot is found by its text, and marked [words in image] when that is the only reason). Every space-separated
 term must match, so "cosmos paywall" narrows rather than widens.
 
 Returns metadata only — use view_inspo afterwards to actually look at the results. Prefer
@@ -266,8 +288,8 @@ searching before viewing: viewing is expensive and this is cheap.
 
 Searches three ways at once, exactly as the app's own search box does, and says which is which:
 an exact match on the words; then anything the phrase reaches BY MEANING; then, if the person has
-switched it on, anything that looks right BY PICTURE — which is the only one that reaches an image
-nobody has ever described.
+switched it on, anything that looks right BY PICTURE. Picture search and the words read from an
+image are the two that reach an image nobody has ever described.
 
 Supports the app's full search language: "quoted phrases" hold words together, and -negation leaves
 things out. Words match whole, so "red" does not match "centered".`,
@@ -296,6 +318,12 @@ things out. Words match whole, so "red" does not match "centered".`,
          in the window means. */
       const terms = parseQuery(query);
       const exact = files.filter((f) => scope(f) && (!terms.length || matchesQuery(haystack(f), terms)));
+      /* Said when the only reason is a word in the picture, so a result is never described as
+         labeled or titled something it is not. The words themselves are not printed: they are
+         read from screenshots of other people's pages and messages, and stay out of the reply. */
+      const byWords = new Set(terms.length && files.some((f) => f.ocr)
+        ? exact.filter((f) => f.ocr && !matchesQuery(haystackWritten(f), terms)).map((f) => f.path)
+        : []);
       const seen = new Set(exact.map((f) => f.path));
 
       /* AND THE OTHER TWO WAYS THE APP CAN LOOK, which this server could not.
@@ -347,9 +375,10 @@ things out. Words match whole, so "red" does not match "centered".`,
         + (all.length > shown.length ? `, showing ${shown.length}` : '') + ':';
       return {
         content: [{ type: 'text' as const, text: [head, ...shown.map(({ f, group }) =>
-          `- ${describe(f)}${group === 'match' ? '' : `  [${group}]`}`)].join('\n') }],
+          `- ${describe(f)}${group === 'match' ? (byWords.has(f.path) ? '  [words in image]' : '') : `  [${group}]`}`)].join('\n') }],
       };
     } catch (err) {
+      if (err instanceof TrialEnded) return { content: [{ type: 'text' as const, text: err.message }], isError: true };
       const message = err instanceof Error ? err.message : String(err);
       return {
         content: [{ type: 'text' as const, text: `Could not reach the archive: ${message}. Studiolo must be running on ${HQ}.` }],
@@ -473,6 +502,7 @@ text search effectively cannot reach.`,
       }
       return { content: [{ type: 'text' as const, text: out.join('\n') }] };
     } catch (err) {
+      if (err instanceof TrialEnded) return { content: [{ type: 'text' as const, text: err.message }], isError: true };
       const message = err instanceof Error ? err.message : String(err);
       return {
         content: [{ type: 'text' as const, text: `Could not reach the archive: ${message}. Studiolo must be running on ${HQ}.` }],
@@ -509,6 +539,7 @@ extension that have not been sorted or described yet.`,
         }],
       };
     } catch (err) {
+      if (err instanceof TrialEnded) return { content: [{ type: 'text' as const, text: err.message }], isError: true };
       const message = err instanceof Error ? err.message : String(err);
       return {
         content: [{ type: 'text' as const, text: `Could not reach the archive: ${message}. Studiolo must be running on ${HQ}.` }],
@@ -540,6 +571,7 @@ what is reported here is the state as of the last edit.`,
       const head = j.savedAt ? `Canvases as of ${j.savedAt}:` : 'Canvases:';
       return { content: [{ type: 'text' as const, text: [head, ...rows].join('\n') }] };
     } catch (err) {
+      if (err instanceof TrialEnded) return { content: [{ type: 'text' as const, text: err.message }], isError: true };
       const message = err instanceof Error ? err.message : String(err);
       return { content: [{ type: 'text' as const, text: `Could not read the canvases: ${message}. Studiolo must be running on ${HQ}.` }], isError: true };
     }
@@ -590,6 +622,7 @@ often the reason a grouping exists.`,
       const head = `${j.project} / ${j.canvas}: ${lines.length} item${lines.length === 1 ? '' : 's'}, in reading order:`;
       return { content: [{ type: 'text' as const, text: [head, ...lines].join('\n') }] };
     } catch (err) {
+      if (err instanceof TrialEnded) return { content: [{ type: 'text' as const, text: err.message }], isError: true };
       const message = err instanceof Error ? err.message : String(err);
       return { content: [{ type: 'text' as const, text: `Could not read that canvas: ${message}. Studiolo must be running on ${HQ}.` }], isError: true };
     }
@@ -646,6 +679,7 @@ Writes to the _manifest.md file beside the image, in plain Markdown, so the word
         .filter(Boolean).join('\n');
       return { content: [{ type: 'text' as const, text: `Written to ${path}.\n${said}` }] };
     } catch (err) {
+      if (err instanceof TrialEnded) return { content: [{ type: 'text' as const, text: err.message }], isError: true };
       const message = err instanceof Error ? err.message : String(err);
       return {
         content: [{ type: 'text' as const, text: `Could not write: ${message}. Studiolo must be running on ${HQ}, and the folder must be one it may write to.` }],
@@ -703,9 +737,10 @@ The extension is kept and cannot be changed — it describes the bytes, not the 
       if (!clean) {
         return { content: [{ type: 'text' as const, text: 'A filename cannot be empty.' }], isError: true };
       }
-      const j = await post('/api/inspo-move', { from: path, name: clean });
+      const j = await post('/api/inspo-move', { from: path, name: clean }, ASKED);
       return { content: [{ type: 'text' as const, text: `Renamed.\n${path}\n→ ${j.to ?? clean}` }] };
     } catch (err) {
+      if (err instanceof TrialEnded) return { content: [{ type: 'text' as const, text: err.message }], isError: true };
       const message = err instanceof Error ? err.message : String(err);
       return {
         content: [{ type: 'text' as const, text: `Could not rename: ${message}. Studiolo must be running on ${HQ}, and the folder must be one it may write to.` }],
@@ -772,12 +807,13 @@ a collision gets a numbered suffix. Any description the file has travels with it
       if (dest.includes('..')) {
         return { content: [{ type: 'text' as const, text: 'A folder cannot contain "..".' }], isError: true };
       }
-      const j = await post('/api/inspo-move', { from: path, folder: dest === '' ? '.' : dest });
+      const j = await post('/api/inspo-move', { from: path, folder: dest === '' ? '.' : dest }, ASKED);
       if (j.unchanged) {
         return { content: [{ type: 'text' as const, text: `Already there.\n${path}` }] };
       }
       return { content: [{ type: 'text' as const, text: `Filed.\n${path}\n→ ${j.to}` }] };
     } catch (err) {
+      if (err instanceof TrialEnded) return { content: [{ type: 'text' as const, text: err.message }], isError: true };
       const message = err instanceof Error ? err.message : String(err);
       return {
         content: [{ type: 'text' as const, text: `Could not move: ${message}. Studiolo must be running on ${HQ}, and both folders must be somewhere it may write to.` }],
