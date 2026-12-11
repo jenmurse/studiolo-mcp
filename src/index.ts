@@ -68,12 +68,23 @@ const { parseQuery, matchesQuery, normalize: normalizeQuery } = await import('..
    throws and is false — so a bare request from this process would be turned away. Naming the app's
    own origin is honest rather than a bypass: this is a local process talking to the app on
    loopback, exactly as `desktop/api.js` does for the menu bar. */
-/* The app's answer when its trial has ended and a tool may not write (D84). Its message is the
-   whole sentence to pass on, said plainly rather than as a failure to reach the app. */
+/* The app's answer when its trial has ended (D87): every tool, reads included, says the app's
+   own sentence. Its message is the app's, passed on word for word. */
 class TrialEnded extends Error {}
 
+/* EVERY REQUEST SAYS IT IS THE ASSISTANT, AND A 423 IS THE TRIAL (D87). After the trial the app
+   refuses the assistant outright, reads included, so a read that came back 423 and was parsed as
+   JSON would have surfaced as a confusing parse error. Thrown as TrialEnded here and turned into
+   the app's own sentence by the wrapper around every tool below. */
+async function hq(url: string, init: RequestInit = {}): Promise<Response> {
+  // A deadline, so a Studiolo that took the connection and never answered ends the tool call (audit 2026-12-10b, P3-20).
+  const res = await fetch(url, { signal: AbortSignal.timeout(60000), ...init, headers: { ...ASKED, ...(init.headers as Record<string, string> || {}) } });
+  if (res.status === 423) throw new TrialEnded((await res.text()).slice(0, 400));
+  return res;
+}
+
 async function post(route: string, body: unknown, extra: Record<string, string> = {}): Promise<any> {
-  const res = await fetch(`${HQ}${route}`, {
+  const res = await hq(`${HQ}${route}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Origin: HQ, ...extra },
     body: JSON.stringify(body),
@@ -99,7 +110,7 @@ class CanvasStateUnknown extends Error {}
 
 async function pathsOnCanvases(): Promise<Set<string>> {
   const used = new Set<string>();
-  const res = await fetch(`${HQ}/api/canvases`);
+  const res = await hq(`${HQ}/api/canvases`);
   /* 404 is the one honest empty: no snapshot has ever been written, so there are no canvases and
    * nothing can be on one. Every other failure is an absence of information, and this used to
    * treat them all as the empty set — `if (!res.ok) return used`.
@@ -150,7 +161,7 @@ async function pathsOnCanvases(): Promise<Set<string>> {
   }
   for (const c of canvases) {
     const qs = new URLSearchParams({ canvas: c.canvas, project: c.project });
-    const r = await fetch(`${HQ}/api/canvases?${qs}`);
+    const r = await hq(`${HQ}/api/canvases?${qs}`);
     // Was `continue`, which quietly dropped a whole canvas from the answer and left the caller
     // believing it had read everything.
     if (!r.ok) {
@@ -171,7 +182,7 @@ async function loadArchive(): Promise<{ files: IndexFile[]; roots: Root[] }> {
      `<img src>`. An assistant searching the archive on somebody's behalf IS somebody asking, so
      the MCP claims it deliberately rather than inheriting it from a missing header.
      (Pre-ship audit 2026-08-20c, P2-2.) */
-  const res = await fetch(`${HQ}/api/inspo-index`, { headers: ASKED });
+  const res = await hq(`${HQ}/api/inspo-index`);
   if (!res.ok) throw new Error(`Studiolo returned ${res.status}`);
   const json = (await res.json()) as { files?: IndexFile[]; roots?: Root[] };
   return { files: json.files ?? [], roots: json.roots ?? [] };
@@ -269,8 +280,30 @@ function describe(f: IndexFile) {
 
 const server = new McpServer({
   name: 'studiolo',
-  version: '1.0.0',
+  version: '1.0.1',
 });
+
+/* Every tool's answer after the trial is the app's sentence, said as an error, whichever request
+   inside the tool met it first. Wrapped once here rather than caught in nine handlers. */
+{
+  const register = (server.tool as any).bind(server);
+  (server as any).tool = (...args: any[]) => {
+    const handler = args[args.length - 1];
+    args[args.length - 1] = async (...a: any[]) => {
+      /* Asked first, once, so a tool whose own requests swallow errors (a missing index, one image
+         that will not load) still says the trial has ended rather than "nothing found". Anything
+         else that goes wrong here is left for the tool to meet and explain in its own words. */
+      try { await hq(`${HQ}/api/app-info`); }
+      catch (err) { if (err instanceof TrialEnded) return { content: [{ type: 'text' as const, text: err.message }], isError: true }; }
+      try { return await handler(...a); }
+      catch (err) {
+        if (err instanceof TrialEnded) return { content: [{ type: 'text' as const, text: err.message }], isError: true };
+        throw err;
+      }
+    };
+    return register(...args);
+  };
+}
 
 // ── Tool: search_inspo ────────────────────────────────────────────────────────
 
@@ -334,7 +367,7 @@ things out. Words match whole, so "red" does not match "centered".`,
          was never downloaded, or a gate that has not been opened simply contributes no extra rows. */
       const extra = async (route: string, group: string) => {
         try {
-          const r = await fetch(`${HQ}${route}?q=${encodeURIComponent(query)}`, { headers: ASKED });
+          const r = await hq(`${HQ}${route}?q=${encodeURIComponent(query)}`);
           if (!r.ok) return [] as Array<{ f: IndexFile; group: string }>;
           const j: any = await r.json();
           const byPath = new Map(files.map((f) => [f.path, f]));
@@ -422,7 +455,7 @@ first and choose deliberately.`,
       const encoded = rel.split('/').map(encodeURIComponent).join('/');
       const url = fullSize ? `${HQ}/inspo/${encoded}` : `${HQ}/thumb/${encoded}`;
       try {
-        const res = await fetch(url);
+        const res = await hq(url);
         if (!res.ok) {
           content.push({ type: 'text' as const, text: `${rel} could not load (${res.status})` });
           continue;
@@ -564,7 +597,7 @@ what is reported here is the state as of the last edit.`,
   {},
   async () => {
     try {
-      const res = await fetch(`${HQ}/api/canvases`);
+      const res = await hq(`${HQ}/api/canvases`);
       const j = (await res.json()) as { canvases?: Array<{ project: string; canvas: string; items: number }>; savedAt?: string; error?: string };
       if (j.error) return { content: [{ type: 'text' as const, text: j.error }], isError: true };
       const rows = (j.canvases ?? []).map((c) => `- ${c.project} / ${c.canvas}: ${c.items} item${c.items === 1 ? '' : 's'}`);
@@ -599,7 +632,7 @@ often the reason a grouping exists.`,
     try {
       const qs = new URLSearchParams({ canvas });
       if (project) qs.set('project', project);
-      const res = await fetch(`${HQ}/api/canvases?${qs}`);
+      const res = await hq(`${HQ}/api/canvases?${qs}`);
       const j = (await res.json()) as {
         project?: string; canvas?: string; savedAt?: string; error?: string;
         canvases?: string[];

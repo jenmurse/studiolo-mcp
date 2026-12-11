@@ -1,6 +1,6 @@
 {
   "name": "studiolo-mcp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "MCP server for Studiolo, the Mac app for visual reference. Requires the Studiolo app.",
   "type": "module",
   "main": "dist/index.js",

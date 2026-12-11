@@ -26,7 +26,7 @@ Let your AI assistant search, look at, and organize everything you save in Studi
 
 It cannot delete anything or change a canvas, and it will not rename or move a file that is on a canvas.
 
-Studiolo is free for 30 days. After that, your assistant can still search, look at pictures, read canvases, and describe items. `rename_file` and `move_file` stop until you enter a license in Studiolo's Settings.
+Studiolo is free for 30 days. After that, every tool stops and says why until you enter a license in Studiolo's Settings.
 
 ## Privacy
 
@@ -34,7 +34,7 @@ Everything stays on your Mac. The server talks only to Studiolo at `localhost`, 
 
 ## Requirements
 
-A Mac on macOS 12 or later with Studiolo open. Building from this repo needs Node 18 or later.
+A Mac on macOS 14 or later with Studiolo open. Building from this repo needs Node 18 or later.
 
 ## Setup
 
